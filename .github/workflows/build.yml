@@ -23,7 +23,7 @@ jobs:
         run: cargo test
         working-directory: plugins/rust-search
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
+        if: ${{ !cancelled() && github.event_name == 'push' }} # fork only: keep the exe even when an unrelated test fails
         with:
           name: WinRust
           path: target/release/plugin-launcher.exe
