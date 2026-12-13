@@ -712,19 +712,26 @@ fn wu_rows() -> Vec<Row> {
     let status = match (&s.busy, &s.found) {
         (Some(b), _) => b.clone(),
         (_, None) => t!("Ещё не проверялось", "Not checked yet", ja: "まだ確認していません", pt: "Ainda não verificado", zh: "尚未检查").into(),
-        (_, Some(f)) if f.is_empty() => t!("Всё установлено", "Up to date", ja: "最新の状態です", pt: "Atualizado", zh: "已是最新").into(),
-        (_, Some(f)) => tf!("Доступно обновлений: {}", "Updates available: {}", ja: "利用可能な更新プログラム: {}", pt: "Atualizações disponíveis: {}", zh: "可用更新：{}", f.len()),
+        (_, Some(f)) if wu::to_install(f) == 0 => t!("Всё установлено", "Up to date", ja: "最新の状態です", pt: "Atualizado", zh: "已是最新").into(),
+        (_, Some(f)) => tf!("Доступно обновлений: {}", "Updates available: {}", ja: "利用可能な更新プログラム: {}", pt: "Atualizações disponíveis: {}", zh: "可用更新：{}", wu::to_install(f)),
     };
+    let optional = wu::include_optional();
+    let skipped = s.found.iter().flatten().filter(|f| f.optional && !optional).count();
     let mut rows = vec![Row::Header(t!("Центр обновления Windows", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新").into()), Row::Info(t!("Состояние", "Status", ja: "状態", pt: "Status", zh: "状态").into(), status)];
     if !s.note.is_empty() {
         rows.push(Row::Info(t!("Результат", "Result", ja: "結果", pt: "Resultado", zh: "结果").into(), s.note.clone()));
     }
-    for title in s.found.iter().flatten().take(30) {
-        rows.push(Row::Info(t!("Обновление", "Update", ja: "更新", pt: "Atualizar", zh: "更新").into(), title.clone()));
+    rows.push(toggle_row(t!("Включать необязательные обновления", "Include optional updates", ja: "オプションの更新プログラムを含める", pt: "Incluir atualizações opcionais", zh: "包括可选更新"), wu::KEY, wu::OPTIONAL, 1, 0));
+    if skipped > 0 {
+        rows.push(Row::Info(t!("Необязательные", "Optional", ja: "オプション", pt: "Opcionais", zh: "可选").into(), tf!("пропущено: {}", "skipped: {}", ja: "スキップ: {}", pt: "ignoradas: {}", zh: "已跳过：{}", skipped)));
+    }
+    for f in s.found.iter().flatten().filter(|f| optional || !f.optional).take(30) {
+        let label = if f.optional { t!("Необязательное", "Optional update", ja: "オプションの更新", pt: "Atualização opcional", zh: "可选更新") } else { t!("Обновление", "Update", ja: "更新", pt: "Atualizar", zh: "更新") };
+        rows.push(Row::Info(label.into(), f.title.clone()));
     }
     if s.busy.is_none() {
         rows.push(Row::Item(t!("Проверить наличие обновлений", "Check for updates", ja: "更新プログラムのチェック", pt: "Verificar atualizações", zh: "检查更新").into(), String::new(), Cmd::Check));
-        if s.found.as_ref().is_some_and(|f| !f.is_empty()) {
+        if s.found.as_ref().is_some_and(|f| wu::to_install(f) > 0) {
             rows.push(Row::Item(t!("Скачать и установить", "Download and install", ja: "ダウンロードしてインストール", pt: "Baixar e instalar", zh: "下载并安装").into(), t!("нужны права администратора", "needs administrator rights", ja: "管理者権限が必要です", pt: "requer direitos de administrador", zh: "需要管理员权限").into(), Cmd::Install));
         }
     }
@@ -2075,6 +2082,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 sys::announce_theme();
                             } else if k == ext::INET {
                                 ext::proxy_changed();
+                            } else if k == wu::KEY {
+                                refresh_page(hwnd); // the list and the count follow the switch at once
                             }
                         }
                     }

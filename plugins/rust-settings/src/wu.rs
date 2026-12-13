@@ -1,19 +1,38 @@
 //! Windows Update through the Windows Update Agent COM API (documented): look for updates, download and install them.
 //! Searching and installing take minutes, so they run in a thread; the window shows `state()`. Installing needs administrator
 //! rights (Windows says "access denied" otherwise, which is reported as such).
+//! Optional updates (the ones Windows marks `BrowseOnly`: previews, some drivers, the Settings app's "Optional updates")
+//! are left out unless the "Include optional updates" switch is on (#335).
 use std::sync::Mutex;
+use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::{
     Win32::System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
         UpdateAgent::*,
     },
-    core::BSTR,
+    core::{BSTR, Interface},
 };
+
+/// Where the "Include optional updates" switch is kept (HKCU, REG_DWORD 1 = include).
+pub const KEY: &str = r"Software\WinRust\WindowsUpdate";
+pub const OPTIONAL: &str = "IncludeOptional";
+
+/// Whether optional updates are listed and installed too; off unless switched on.
+pub fn include_optional() -> bool {
+    crate::sys::dword(HKEY_CURRENT_USER, KEY, OPTIONAL) == Some(1)
+}
+
+/// An update waiting to be installed.
+#[derive(Clone)]
+pub struct Found {
+    pub title: String,
+    pub optional: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct State {
     pub busy: Option<String>,   // what is going on right now
-    pub found: Option<Vec<String>>, // titles of the updates waiting; None: not looked yet
+    pub found: Option<Vec<Found>>, // the updates waiting, optional ones included; None: not looked yet
     pub note: String,           // the result of the last action
 }
 
@@ -41,8 +60,38 @@ fn search(s: &IUpdateSession) -> windows::core::Result<IUpdateCollection> {
     unsafe { s.CreateUpdateSearcher()?.Search(&BSTR::from("IsInstalled=0 and IsHidden=0"))?.Updates() }
 }
 
-fn titles(c: &IUpdateCollection) -> Vec<String> {
-    unsafe { (0..c.Count().unwrap_or(0)).filter_map(|i| c.get_Item(i).ok()).filter_map(|u| u.Title().ok()).map(|t| t.to_string()).collect() }
+/// Optional: Windows offers it only to someone who picks it (`IUpdate3::BrowseOnly`), never on its own.
+fn is_optional(u: &IUpdate) -> bool {
+    unsafe { u.cast::<IUpdate3>().and_then(|u| u.BrowseOnly()).is_ok_and(|b| b.as_bool()) }
+}
+
+fn list(c: &IUpdateCollection) -> Vec<Found> {
+    unsafe {
+        (0..c.Count().unwrap_or(0))
+            .filter_map(|i| c.get_Item(i).ok())
+            .filter_map(|u| Some(Found { title: u.Title().ok()?.to_string(), optional: is_optional(&u) }))
+            .collect()
+    }
+}
+
+/// The updates of `found` to install: all of them, or all but the optional ones.
+fn wanted(found: &IUpdateCollection, optional: bool) -> windows::core::Result<IUpdateCollection> {
+    unsafe {
+        let out: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_INPROC_SERVER)?;
+        for i in 0..found.Count()? {
+            let u = found.get_Item(i)?;
+            if optional || !is_optional(&u) {
+                out.Add(&u)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// How many of `found` are to be installed with the switch as it is now.
+pub fn to_install(found: &[Found]) -> usize {
+    let optional = include_optional();
+    found.iter().filter(|f| optional || !f.optional).count()
 }
 
 fn err_text(e: &windows::core::Error) -> String {
@@ -75,8 +124,8 @@ fn start(what: &str, done: impl FnOnce() + Send + 'static, job: impl FnOnce() ->
 pub fn check(done: impl FnOnce() + Send + 'static) {
     start(t!("Поиск обновлений…", "Checking for updates…", ja: "更新プログラムを確認しています…", pt: "Verificando atualizações…", zh: "正在检查更新…"), done, || match session().and_then(|s| search(&s)) {
         Ok(c) => {
-            let t = titles(&c);
-            let note = if t.is_empty() { t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新").into() } else { tf!("Найдено обновлений: {}", "Updates found: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", t.len()) };
+            let t = list(&c);
+            let note = if to_install(&t) == 0 { t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新").into() } else { tf!("Найдено обновлений: {}", "Updates found: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", to_install(&t)) };
             with(|s| s.found = Some(t));
             note
         }
@@ -90,7 +139,7 @@ pub fn install(done: impl FnOnce() + Send + 'static) {
         let run = || -> windows::core::Result<String> {
             unsafe {
                 let s = session()?;
-                let found = search(&s)?;
+                let found = wanted(&search(&s)?, include_optional())?;
                 if found.Count()? == 0 {
                     return Ok(t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新").into());
                 }
